@@ -2,47 +2,73 @@ import os
 import numpy as np
 import tensorflow as tf
 from keras.models import Sequential
-from keras.layers import Dense, Dropout, Flatten
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import LabelEncoder
-from load_features import load_hand_features_only
+from keras.layers import Dense, Dropout, BatchNormalization, Input
+from keras.callbacks import EarlyStopping, ReduceLROnPlateau
 
-def train_optimized_hand_model():
-    # 1. Load the chopped hand-only data matrices
-    X, y = load_hand_features_only()
-    if X is None: return
-    
-    # Encode textual target signs labels into numerical numbers
-    label_encoder = LabelEncoder()
-    y_encoded = label_encoder.fit_transform(y)
-    num_classes = len(np.unique(y_encoded))
-    
-    # Train / Test / Validation Split Strategy (Mam's Requirement)
-    X_train, X_test, y_train, y_test = train_test_split(X, y_encoded, test_size=0.2, random_state=42)
-    
-    # 2. Build Dense ANN Classifier optimized for 126 inputs (No Pose noise)
-    model = Sequential([
-        Flatten(input_shape=(30, 126)), # 30 frames sequence window * 126 keypoints metrics
-        Dense(256, activation='relu'),
-        Dropout(0.3), # Dropout layer to actively prevent overfitting
-        Dense(128, activation='relu'),
-        Dropout(0.2),
-        Dense(64, activation='relu'),
-        Dense(num_classes, activation='softmax') # Final classification output probability
-    ])
-    
-    model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
-    
-    print("\n🚀 Starting Model Training with batch size 32 to avoid system load...")
-    # Training with active validation data splits
-    model.fit(X_train, y_train, epochs=40, batch_size=32, validation_data=(X_test, y_test))
-    
-    # Save the polished accurate brain weights
+def train_and_export_model():
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    model_save_path = os.path.join(base_dir, 'models', 'psl_ann_model.h5')
-    model.save(model_save_path)
-    
-    print(f"\n🎉 High-Accuracy Model successfully saved at: {model_save_path}")
+    processed_dir = os.path.join(base_dir, 'data', 'processed')
+    models_dir = os.path.join(base_dir, 'models')
+    os.makedirs(models_dir, exist_ok=True)
+
+    X_train = np.load(os.path.join(processed_dir, 'X_train.npy'))
+    y_train = np.load(os.path.join(processed_dir, 'y_train.npy'))
+    X_val = np.load(os.path.join(processed_dir, 'X_val.npy'))
+    y_val = np.load(os.path.join(processed_dir, 'y_val.npy'))
+    X_test = np.load(os.path.join(processed_dir, 'X_test.npy'))
+    y_test = np.load(os.path.join(processed_dir, 'y_test.npy'))
+    classes = np.load(os.path.join(processed_dir, 'classes.npy'))
+
+    num_classes = len(classes)
+    print(f"Loaded {num_classes} classes | Train samples: {len(X_train)}")
+
+    model = Sequential([
+        Input(shape=(126,)),
+        Dense(256, activation='relu'),
+        BatchNormalization(),
+        Dropout(0.3),
+        Dense(128, activation='relu'),
+        BatchNormalization(),
+        Dropout(0.25),
+        Dense(64, activation='relu'),
+        Dense(num_classes, activation='softmax')
+    ])
+
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(learning_rate=0.001),
+        loss='sparse_categorical_crossentropy',
+        metrics=['accuracy']
+    )
+
+    callbacks = [
+        EarlyStopping(monitor='val_accuracy', patience=10, restore_best_weights=True),
+        ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=4, min_lr=1e-5)
+    ]
+
+    print("\nStarting ANN Model Training...")
+    model.fit(
+        X_train, y_train,
+        epochs=60,
+        batch_size=32,
+        validation_data=(X_val, y_val),
+        callbacks=callbacks
+    )
+
+    test_loss, test_acc = model.evaluate(X_test, y_test, verbose=0)
+    print(f"\nFinal Test Accuracy: {test_acc * 100:.2f}%")
+
+    # Save .h5 model
+    h5_path = os.path.join(models_dir, 'psl_ann_model.h5')
+    model.save(h5_path)
+    print(f"Saved Keras model: {h5_path}")
+
+    # Export .tflite model for Flutter mobile app
+    converter = tf.lite.TFLiteConverter.from_keras_model(model)
+    tflite_model = converter.convert()
+    tflite_path = os.path.join(models_dir, 'psl_ann_model.tflite')
+    with open(tflite_path, 'wb') as f:
+        f.write(tflite_model)
+    print(f"Saved TFLite model for Flutter: {tflite_path}")
 
 if __name__ == "__main__":
-    train_optimized_hand_model()
+    train_and_export_model()

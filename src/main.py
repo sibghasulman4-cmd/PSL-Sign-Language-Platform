@@ -13,20 +13,19 @@ import threading
 base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 model_path = os.path.join(base_dir, 'models', 'psl_ann_model.h5')
 task_path = os.path.join(base_dir, 'models', 'hand_landmarker.task')
+classes_path = os.path.join(base_dir, 'data', 'processed', 'classes.npy')
 
-TARGET_SIGNS = [
-    'A', 'Alif', 'B', 'Bay', 'C', 'Come', 'D', 'Drink', 'E', 'Eat',
-    'Father', 'Food', 'Go', 'Good', 'Hello', 'Help', 'Mother', 'No',
-    'Pakistan', 'Pay', 'Please', 'School', 'Se', 'Sleep', 'Sorry', 'Stop',
-    'Student', 'Te', 'Teacher', 'ThankYou', 'Water', 'Yes'
-]
-
-print(" Loading trained PSL AI Model Brain...")
+print("Loading trained PSL AI Model Brain...")
 model = load_model(model_path)
+TARGET_SIGNS = np.load(classes_path)
 
-print(" Connecting to hand_landmarker.task inside the models folder...")
+print("Connecting to hand_landmarker.task inside the models folder...")
 base_options = python.BaseOptions(model_asset_path=task_path)
-options = vision.HandLandmarkerOptions(base_options=base_options, num_hands=2)
+options = vision.HandLandmarkerOptions(
+    base_options=base_options,
+    num_hands=2,
+    min_hand_detection_confidence=0.5
+)
 detector = vision.HandLandmarker.create_from_options(options)
 
 # --- Text-to-Speech via Windows System.Speech (Non-Blocking) ---
@@ -55,37 +54,37 @@ def speak_text(text):
     threading.Thread(target=run_speech, daemon=True).start()
 
 
+def normalize_hand(hand_landmarks):
+    coords = np.array([[lm.x, lm.y, lm.z] for lm in hand_landmarks], dtype=np.float32)
+    wrist = coords[0].copy()
+    coords = coords - wrist
+    max_val = np.max(np.abs(coords))
+    if max_val > 0:
+        coords = coords / max_val
+    return coords
+
+
 def extract_live_features(detection_result):
-    """Processes HandLandmarker result directly into matching sequence dimensions (126 features)."""
-    lh_flat = np.zeros(21 * 3)
-    rh_flat = np.zeros(21 * 3)
-
-    if detection_result.hand_landmarks and detection_result.handedness:
-        for idx, handedness_list in enumerate(detection_result.handedness):
-            if len(handedness_list) > 0:
-                hand_label = handedness_list[0].category_name
-                if idx < len(detection_result.hand_landmarks):
-                    landmarks = detection_result.hand_landmarks[idx]
-                    coords = np.array([[lm.x, lm.y, lm.z] for lm in landmarks]).flatten()
-                    if hand_label == "Left" or hand_label == "Left_Hand":
-                        lh_flat = coords
-                    else:
-                        rh_flat = coords
-
-    return np.concatenate([lh_flat, rh_flat])
+    """Matches the exact wrist-normalized 126-feature structure used during training."""
+    hand_0 = normalize_hand(detection_result.hand_landmarks[0])
+    hand_1 = (
+        normalize_hand(detection_result.hand_landmarks[1])
+        if len(detection_result.hand_landmarks) > 1
+        else np.zeros((21, 3), dtype=np.float32)
+    )
+    return np.concatenate([hand_0.flatten(), hand_1.flatten()])
 
 
 cap = cv2.VideoCapture(0)
-sequence = []
 sentence = []
 predictions = []
-threshold = 0.35
+threshold = 0.70
 last_spoken_word = ""
 current_display_text = "Waiting for Sign..."
 current_confidence = 0.0
 is_uncertain = False
 
-print(" Activating Webcam Stream window safely...")
+print("Activating Webcam Stream window safely...")
 
 while cap.isOpened():
     ret, frame = cap.read()
@@ -116,12 +115,9 @@ while cap.isOpened():
     )
     detection_result = detector.detect(mp_image)
 
-    keypoints = extract_live_features(detection_result)
-    sequence.append(keypoints)
-    sequence = sequence[-30:]
-
-    if len(sequence) == 30:
-        input_data = np.expand_dims(sequence, axis=0)
+    if detection_result.hand_landmarks:
+        keypoints = extract_live_features(detection_result)
+        input_data = np.expand_dims(keypoints, axis=0)  # Shape: (1, 126)
         res = model.predict(input_data, verbose=0)
 
         confidence_scores = res.flatten()
@@ -129,39 +125,40 @@ while cap.isOpened():
         current_confidence = float(confidence_scores[predicted_idx])
         predictions.append(predicted_idx)
 
-        if len(predictions) >= 3 and np.all(np.array(predictions[-3:]) == predicted_idx):
-            if current_confidence > threshold:
-                predicted_sign = TARGET_SIGNS[predicted_idx]
+        # Predict instantly once 4 consecutive frames agree
+        if len(predictions) >= 4 and np.all(np.array(predictions[-4:]) == predicted_idx):
+            if current_confidence >= threshold:
+                predicted_sign = str(TARGET_SIGNS[predicted_idx])
                 current_display_text = f"{predicted_sign} ({current_confidence * 100:.1f}%)"
                 is_uncertain = False
-                print(f"Detected Live Sign: {predicted_sign} with Accuracy: {current_confidence * 100:.1f}%")
+                print(f"Detected Live Sign: {predicted_sign} ({current_confidence * 100:.1f}%)")
 
-                if len(sentence) > 0:
-                    if predicted_sign != sentence[-1]:
-                        sentence.append(predicted_sign)
-                        last_spoken_word = predicted_sign
-                        speak_text(predicted_sign)
-                else:
+                if len(sentence) == 0 or predicted_sign != sentence[-1]:
                     sentence.append(predicted_sign)
                     last_spoken_word = predicted_sign
                     speak_text(predicted_sign)
             else:
-                current_display_text = f"Uncertain ({current_confidence * 100:.1f}%) - Try Again"
+                current_display_text = f"Uncertain ({current_confidence * 100:.1f}%) - Hold Steady"
                 is_uncertain = True
 
-        if len(sentence) > 3:
-            sentence = sentence[-3:]
+        if len(sentence) > 4:
+            sentence = sentence[-4:]
 
-    if detection_result.hand_landmarks:
+        # Draw green hand landmarks
         for hand_landmarks in detection_result.hand_landmarks:
             for lm in hand_landmarks:
                 cx, cy = int(lm.x * w), int(lm.y * h)
-                cv2.circle(frame, (cx, cy), 3, (0, 255, 0), -1)
+                cv2.circle(frame, (cx, cy), 4, (0, 255, 0), -1)
+    else:
+        predictions.clear()
+        current_confidence = 0.0
+        is_uncertain = False
+        current_display_text = "Waiting for Sign..."
 
     # --- Color-Coded Top Status Bar ---
     if current_display_text == "Waiting for Sign...":
         bar_color = (245, 117, 16)
-    elif is_uncertain or current_confidence <= threshold:
+    elif is_uncertain or current_confidence < threshold:
         bar_color = (0, 140, 255)
     else:
         bar_color = (40, 140, 40)
@@ -201,20 +198,19 @@ while cap.isOpened():
     if cv2.getWindowProperty('PSL Live Sign Translation Engine', cv2.WND_PROP_VISIBLE) < 1:
         break
 
-    key = cv2.waitKey(30) & 0xFF
+    key = cv2.waitKey(20) & 0xFF
     if key in (ord('s'), ord('S')):
         if last_spoken_word:
             print(f"Replaying Sound for: {last_spoken_word}")
             speak_text(last_spoken_word)
 
     elif key in (ord('c'), ord('C')):
-        sequence.clear()
         sentence.clear()
         predictions.clear()
         current_confidence = 0.0
         is_uncertain = False
         current_display_text = "Waiting for Sign..."
-        print("Cleared sequence, predictions, and sentence history.")
+        print("Cleared predictions and history.")
 
     elif key in (ord('q'), ord('Q')):
         break
